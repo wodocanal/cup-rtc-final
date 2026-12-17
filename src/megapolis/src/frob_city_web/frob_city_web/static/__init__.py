@@ -1,1 +1,0 @@
-"""Packaged static dashboard assets."""
