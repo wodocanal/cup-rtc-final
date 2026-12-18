@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -e
+cd -- "$(dirname -- "$0")"
+source /opt/ros/jazzy/setup.bash
+if [[ ! -e install/frob_sim/share/frob_sim/launch/copper_gazebo.launch.py ]]; then
+    colcon build --packages-up-to frob_sim
+fi
+source install/setup.bash
+exec ros2 launch frob_sim copper_gazebo.launch.py "$@"

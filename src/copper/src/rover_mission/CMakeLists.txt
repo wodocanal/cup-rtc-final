@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.8)
+project(rover_mission LANGUAGES NONE)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/copper_mission_physical.py scripts/copper_camera_reader.py DESTINATION lib/${PROJECT_NAME})
+ament_package()

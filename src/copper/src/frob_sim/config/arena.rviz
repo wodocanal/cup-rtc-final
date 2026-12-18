@@ -1,0 +1,30 @@
+Visualization Manager:
+  Global Options:
+    Fixed Frame: arena
+    Frame Rate: 25
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid 10 cm
+      Enabled: true
+      Cell Size: 0.1
+      Plane Cell Count: 40
+    - Class: rviz_default_plugins/Axes
+      Name: Robot axes
+      Enabled: true
+      Length: 0.18
+      Radius: 0.008
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Wall and offset
+      Enabled: true
+      Topic:
+        Value: /sim/wall_follow/markers
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Simulated wall, robot and actual track
+      Enabled: true
+      Topic:
+        Value: /sim/scene
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 330
+      Angle: -1.5708

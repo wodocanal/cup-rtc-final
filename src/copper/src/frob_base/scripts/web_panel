@@ -1,0 +1,303 @@
+#!/usr/bin/python3
+import asyncio
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import rclpy
+from aiohttp import web
+from ament_index_python.packages import get_package_share_directory
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Float64
+from rclpy.node import Node
+
+DIRECTIONS = {'forward': (1, 0), 'back': (-1, 0), 'left': (0, 1), 'right': (0, -1)}
+PAGE = Path(get_package_share_directory('frob_base')) / 'web' / 'index.html'
+AUDIO_DIR = Path.home() / '.frob' / 'audio'
+AUDIO_DEVICE = 'alsa/hw:2,0'
+
+
+class Panel(Node):
+    def __init__(self):
+        super().__init__('frob_web')
+        self.pub = self.create_publisher(Twist, 'cmd_vel', 1)
+        self.create_subscription(Odometry, 'odom', self.odometry, 1)
+        wheel_topic = self.declare_parameter('wheel_feedback_topic', '').value
+        self.last_wheels = math.inf
+        if wheel_topic:
+            self.last_wheels = -math.inf
+            self.create_subscription(Odometry, wheel_topic, self.wheel_feedback, 1)
+        self.pose = (0., 0., 0.)
+        self.imu_heading = None
+        self.last_imu = self.last_scan = -math.inf
+        self.scan_counts = None
+        self.create_subscription(Float64, 'imu/yaw', self.imu, 1)
+        self.create_subscription(LaserScan, 'scan', self.scan, 1)
+        self.last_odom = self.heartbeat = -math.inf
+        self.owner = self.goal = None
+        self.manual = (0., 0., 0.)
+        self.status = 'Остановлен'
+        self.progress = 0.
+        self.speed = .2
+        AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+        self.audio_process = None
+        self.audio_name = ''
+        self.audio_volume = 70
+
+    def audio_files(self):
+        return sorted(p.name for p in AUDIO_DIR.iterdir()
+                      if p.is_file() and p.suffix.lower() == '.mp3')
+
+    def audio_stop(self):
+        if self.audio_process and self.audio_process.poll() is None:
+            self.audio_process.terminate()
+            try:
+                self.audio_process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.audio_process.kill()
+        self.audio_process = None
+        self.audio_name = ''
+
+    def audio_play(self, source, name):
+        self.audio_stop()
+        self.audio_process = subprocess.Popen(
+            ['mpv', '--no-video', '--really-quiet', '--ao=alsa',
+             '--audio-device=' + AUDIO_DEVICE, '--volume=' + str(self.audio_volume),
+             '--', source], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.audio_name = name
+
+    def audio_command(self, data):
+        action = data.get('action')
+        if action == 'stop':
+            self.audio_stop()
+        elif action == 'play':
+            name = data.get('name', '')
+            if name not in self.audio_files():
+                raise ValueError('track')
+            self.audio_play(str(AUDIO_DIR / name), name)
+        elif action == 'radio':
+            url = str(data.get('url', '')).strip()
+            if not re.match(r'^https?://[^\s]+$', url):
+                raise ValueError('radio url')
+            self.audio_play(url, url)
+        elif action == 'volume':
+            value = int(data.get('value', 70))
+            if not 0 <= value <= 100:
+                raise ValueError('volume')
+            self.audio_volume = value
+            if self.audio_name:
+                current = self.audio_name
+                source = current if current.startswith(('http://', 'https://')) else str(AUDIO_DIR / current)
+                self.audio_play(source, current)
+        else:
+            raise ValueError('audio action')
+
+    def audio_state(self):
+        if self.audio_process and self.audio_process.poll() is not None:
+            self.audio_process = None
+            self.audio_name = ''
+        return {'files': self.audio_files(), 'name': self.audio_name,
+                'volume': self.audio_volume, 'playing': bool(self.audio_name)}
+
+    def imu(self, msg):
+        self.imu_heading = msg.data
+        self.last_imu = time.monotonic()
+
+    def scan(self, msg):
+        self.scan_counts = [sum(map(math.isfinite, msg.ranges)), len(msg.ranges)]
+        self.last_scan = time.monotonic()
+
+    def wheel_feedback(self, _msg):
+        self.last_wheels = time.monotonic()
+
+    def online(self):
+        return time.monotonic() - min(self.last_wheels, self.last_odom) < .35
+
+    def odometry(self, msg):
+        p = msg.pose.pose
+        self.pose = (p.position.x, p.position.y, 2*math.atan2(p.orientation.z, p.orientation.w))
+        self.last_odom = time.monotonic()
+
+    def stop(self, status):
+        if rclpy.ok():
+            self.pub.publish(Twist())
+        self.owner = self.goal = None
+        self.status = status
+
+    def command_from_browser(self, ws, data):
+        action = data['action']
+        if action == 'stop':
+            self.stop('Остановлен')
+            return
+        if action == 'ping':
+            if self.owner is ws:
+                self.heartbeat = time.monotonic()
+            return
+        if self.owner not in (None, ws) or not self.online():
+            return
+        speed = float(data['speed'])
+        if not 0 < speed <= 1.05:
+            raise ValueError('speed')
+        if action == 'drive':
+            x, y, turn = (int(data[k]) for k in ('x','y','turn'))
+            if any(abs(v)>1 for v in (x,y,turn)):
+                raise ValueError('direction')
+            scale = speed / max(1, math.hypot(x,y))
+            self.manual = (x*scale, y*scale, turn*speed/.182)
+            self.goal = None
+            self.status = 'Ручное управление'
+        elif action == 'distance':
+            distance = float(data['distance'])
+            if not math.isfinite(distance) or distance <= 0:
+                raise ValueError('distance')
+            dx,dy = DIRECTIONS[data['direction']]
+            x,y,h = self.pose
+            ux,uy = dx*math.cos(h)-dy*math.sin(h), dx*math.sin(h)+dy*math.cos(h)
+            self.goal = (x,y,ux,uy,distance)
+            self.best_remaining = distance
+            self.last_progress = time.monotonic()
+            self.progress = 0.
+            self.status = 'Проезд по одометрии'
+        else:
+            raise ValueError('action')
+        self.speed = speed
+        self.owner = ws
+        self.heartbeat = time.monotonic()
+
+    def tick(self):
+        if self.owner is None:
+            return
+        now = time.monotonic()
+        if not self.online() or now-self.heartbeat > .45:
+            self.stop('Потеря связи')
+            return
+        vx,vy,w = self.manual
+        if self.goal:
+            sx,sy,ux,uy,d = self.goal
+            x,y,h = self.pose
+            self.progress = (x-sx)*ux+(y-sy)*uy
+            ex,ey = (sx-x)+ux*d, (sy-y)+uy*d
+            remaining = math.hypot(ex,ey)
+            if remaining <= .008:
+                self.stop('Дистанция достигнута')
+                return
+            if remaining < self.best_remaining-.003:
+                self.best_remaining, self.last_progress = remaining, now
+            if now-self.last_progress > 2:
+                self.stop('Нет продвижения к цели')
+                return
+            gain = min(self.speed / remaining, 2.)
+            vx = gain*(ex*math.cos(h)+ey*math.sin(h))
+            vy = gain*(-ex*math.sin(h)+ey*math.cos(h))
+            w = 0.
+        msg = Twist()
+        msg.linear.x, msg.linear.y, msg.angular.z = float(vx),float(vy),float(w)
+        self.pub.publish(msg)
+
+
+async def main():
+    rclpy.init()
+    panel = Panel()
+    clients = set()
+
+    async def index(request):
+        return web.FileResponse(PAGE)
+
+    async def audio_state(request):
+        return web.json_response(panel.audio_state())
+
+    async def audio_action(request):
+        try:
+            panel.audio_command(await request.json())
+        except (ValueError, KeyError, TypeError, OverflowError):
+            raise web.HTTPBadRequest(text='invalid audio command')
+        return web.json_response(panel.audio_state())
+
+    async def audio_upload(request):
+        reader = await request.multipart()
+        field = await reader.next()
+        if field is None or field.name != 'file':
+            raise web.HTTPBadRequest(text='file is required')
+        original = Path(field.filename or '').name
+        if not original.lower().endswith('.mp3'):
+            raise web.HTTPBadRequest(text='only MP3 files are supported')
+        safe = re.sub(r'[^A-Za-z0-9._ -]+', '_', original).strip()[:120]
+        if not safe:
+            raise web.HTTPBadRequest(text='invalid filename')
+        target = AUDIO_DIR / safe
+        size = 0
+        with target.open('wb') as output:
+            while True:
+                chunk = await field.read_chunk(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > 100 * 1024 * 1024:
+                    target.unlink(missing_ok=True)
+                    raise web.HTTPRequestEntityTooLarge(max_size=100 * 1024 * 1024, actual_size=size)
+                output.write(chunk)
+        return web.json_response(panel.audio_state())
+
+    async def socket(request):
+        if (request.host not in ('127.0.0.1:8765', 'localhost:8765')
+                or request.headers.get('Origin') != 'http://' + request.host):
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse(max_msg_size=2048)
+        await ws.prepare(request)
+        clients.add(ws)
+        try:
+            async for msg in ws:
+                if msg.type == web.WSMsgType.TEXT:
+                    try:
+                        panel.command_from_browser(ws,json.loads(msg.data))
+                    except (ValueError,KeyError,TypeError,OverflowError):
+                        if panel.owner is ws:
+                            panel.stop('Ошибка команды')
+        finally:
+            clients.discard(ws)
+            if panel.owner is ws:
+                panel.stop('Управление отключено')
+        return ws
+
+    app = web.Application()
+    app.router.add_get('/', index)
+    app.router.add_get('/audio/state', audio_state)
+    app.router.add_post('/audio/action', audio_action)
+    app.router.add_post('/audio/upload', audio_upload)
+    app.router.add_get('/control', socket)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, '127.0.0.1', 8765).start()
+    try:
+        while rclpy.ok():
+            for _ in range(10):
+                rclpy.spin_once(panel,timeout_sec=0)
+            panel.tick()
+            for ws in tuple(clients):
+                try:
+                    await asyncio.wait_for(ws.send_json(dict(pose=panel.pose, status=panel.status,
+                        imu_yaw=panel.imu_heading if time.monotonic()-panel.last_imu < .35 else None,
+                        scan=panel.scan_counts if time.monotonic()-panel.last_scan < .5 else None,
+                        progress=panel.progress, online=panel.online())), .05)
+                except (ConnectionError, asyncio.TimeoutError):
+                    clients.discard(ws)
+                    if panel.owner is ws:
+                        panel.stop('Потеря связи')
+            await asyncio.sleep(.035)
+    finally:
+        panel.audio_stop()
+        panel.stop('Остановлен')
+        await runner.cleanup()
+        panel.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

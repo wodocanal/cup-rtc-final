@@ -1,0 +1,37 @@
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Fixed Frame: odom
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid 10 cm
+      Enabled: true
+      Cell Size: 0.1
+      Plane Cell Count: 100
+      Color: 130; 130; 130
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Wheels
+      Enabled: true
+      Topic:
+        Value: /wheel_model
+    - Class: rviz_default_plugins/Odometry
+      Name: Encoder odometry
+      Enabled: true
+      Topic:
+        Value: /odom
+      Keep: 60
+      Position Tolerance: 0.04
+      Angle Tolerance: 0.15
+      Shape:
+        Value: Arrow
+        Shaft Length: 0.10
+        Shaft Radius: 0.008
+        Head Length: 0.035
+        Head Radius: 0.016
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 2
+      Pitch: 1.45
+      Yaw: 1.57

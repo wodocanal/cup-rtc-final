@@ -1,0 +1,115 @@
+#!/usr/bin/python3
+"""Drive a positional servo on a PCA9685 channel from the /servo/angle topic.
+
+The topic carries an angle in degrees (``std_msgs/Float64``) mapped onto the
+configured PCA9685 channel.  At start-up the servo is commanded to its zero
+position before any message is processed.
+"""
+
+import math
+import time
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import Float64
+from smbus2 import SMBus
+
+# PCA9685 registers
+MODE1 = 0x00
+MODE2 = 0x01
+PRESCALE = 0xFE
+LED0_ON_L = 0x06
+MODE1_RESTART = 0x80
+MODE1_AI = 0x20
+MODE1_SLEEP = 0x10
+MODE2_OUTDRV = 0x04
+
+OSC_CLOCK = 25_000_000
+
+
+class ServoPca9685(Node):
+    def __init__(self):
+        super().__init__('servo_pca9685')
+        self.bus_num = self.declare_parameter('i2c_bus', 5).value
+        self.address = self.declare_parameter('i2c_address', 0x40).value
+        self.channel = self.declare_parameter('channel', 0).value
+        self.frequency = self.declare_parameter('frequency', 50.0).value
+        self.min_angle = self.declare_parameter('min_angle', 0.0).value
+        self.max_angle = self.declare_parameter('max_angle', 180.0).value
+        self.min_pulse = self.declare_parameter('min_pulse_us', 500.0).value
+        self.max_pulse = self.declare_parameter('max_pulse_us', 2500.0).value
+        self.zero_angle = self.declare_parameter('zero_angle', 110.0).value
+
+        if not 0 <= self.channel <= 15:
+            raise ValueError('channel must be between 0 and 15')
+        if not 0 < self.frequency <= 1600:
+            raise ValueError('frequency must be in (0, 1600] Hz')
+        if self.max_angle <= self.min_angle:
+            raise ValueError('max_angle must be greater than min_angle')
+        if self.max_pulse <= self.min_pulse:
+            raise ValueError('max_pulse_us must be greater than min_pulse_us')
+
+        self.bus = SMBus(self.bus_num)
+        self.pwm_off = 0  # last duty written, used to avoid redundant I2C traffic
+        self.setup_device()
+        self.set_angle(self.zero_angle)
+
+        self.create_subscription(Float64, 'servo/angle', self.on_angle, 10)
+        self.get_logger().info(
+            f'servo_pca9685 ready: i2c-{self.bus_num}@0x{self.address:02x} '
+            f'channel={self.channel} zero={self.zero_angle} deg')
+
+    def setup_device(self):
+        # MODE1 must be read/written as a single byte to preserve the other bits.
+        self.bus.write_byte_data(self.address, MODE2, MODE2_OUTDRV)
+        prescale = round(OSC_CLOCK / (4096.0 * self.frequency)) - 1
+        prescale = max(3, min(255, prescale))
+        old_mode = self.bus.read_byte_data(self.address, MODE1)
+        self.bus.write_byte_data(self.address, MODE1,
+                                 (old_mode & ~MODE1_RESTART) | MODE1_SLEEP)
+        self.bus.write_byte_data(self.address, PRESCALE, prescale)
+        self.bus.write_byte_data(self.address, MODE1, old_mode)
+        # Restart requires ~500us of settle time after clearing the sleep bit.
+        time.sleep(0.005)
+        self.bus.write_byte_data(self.address, MODE1, old_mode | MODE1_RESTART | MODE1_AI)
+        time.sleep(0.005)
+
+    def pulse_to_ticks(self, pulse_us):
+        period_us = 1_000_000.0 / self.frequency
+        return int(round(pulse_us / period_us * 4096.0)) & 0xFFF
+
+    def set_angle(self, angle):
+        angle = max(self.min_angle, min(self.max_angle, float(angle)))
+        span = self.max_angle - self.min_angle
+        pulse = self.min_pulse + (angle - self.min_angle) / span * (self.max_pulse - self.min_pulse)
+        ticks = self.pulse_to_ticks(pulse)
+        if ticks == self.pwm_off:
+            return angle
+        self.pwm_off = ticks
+        base = LED0_ON_L + 4 * self.channel
+        self.bus.write_i2c_block_data(self.address, base, [0, 0, ticks & 0xFF, ticks >> 8])
+        return angle
+
+    def on_angle(self, msg):
+        if not math.isfinite(msg.data):
+            self.get_logger().warn('ignoring non-finite angle')
+            return
+        applied = self.set_angle(msg.data)
+        if applied != msg.data:
+            self.get_logger().warn(
+                f'angle {msg.data} clamped to {applied} '
+                f'[{self.min_angle}, {self.max_angle}]')
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ServoPca9685()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

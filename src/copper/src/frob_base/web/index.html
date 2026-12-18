@@ -1,0 +1,65 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FROB · Управление платформой</title>
+<style>
+:root{color-scheme:dark;--ink:#e6eee3;--line:#42504a;--lime:#c3f46c}*{box-sizing:border-box}body{margin:0;background:#121916;color:var(--ink);font:16px "DejaVu Sans",sans-serif}main{max-width:1080px;margin:auto;padding:4vw}header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:1rem}header{border-bottom:1px solid var(--line);padding-bottom:18px}strong,output,.key,.metric{font-family:"DejaVu Sans Mono",monospace}header strong{letter-spacing:.18em;color:var(--lime)}h1{font-size:clamp(28px,4.5vw,54px);letter-spacing:-.055em;margin:36px 0}h2{font-size:20px;margin:0 0 20px}section{background:#1c2520;border:1px solid var(--line);border-radius:9px;padding:24px}.layout{display:grid;grid-template-columns:1.15fr 1fr;gap:16px}.side{display:grid;gap:16px}input,select,button{font:inherit}select,input[type=number],button{background:#27332c;color:inherit;border:1px solid #59675e;border-radius:5px;padding:10px}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--lime)}button:disabled{opacity:.5}.pad{margin:24px auto;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:330px}.key{font-size:24px;touch-action:none;user-select:none;display:grid;gap:4px;place-items:center}.key small{font:12px sans-serif;color:#c0cec2}.key.on,.start{background:var(--lime);color:#192119}.key.on small{color:inherit}input[type=range]{width:100%;accent-color:var(--lime)}.stop{width:100%;background:#763e31;border-color:#b17a6d;font-weight:bold}.fields{display:flex;gap:12px;flex-wrap:wrap}.fields label{flex:1;min-width:100px}label input,label select{display:block;width:100%;margin:7px 0 14px}.start{width:100%}.metric{font-size:20px;line-height:1.8}footer{margin:16px 0;color:#b5c5ba}.online{color:var(--lime)}@media(max-width:700px){.layout{grid-template-columns:1fr}section{padding:16px}}
+.heading{display:flex;justify-content:space-around;text-align:center;margin:15px 0}.arrow{display:block;color:var(--lime);font-size:38px;line-height:1.2}.heading article+article .arrow{color:#7ed9f3}.heading output{display:block}.audio{margin-top:16px}.audio .fields{align-items:end}.audio label{flex:1}.audio button{white-space:nowrap}.audio p{color:#b5c5ba;margin-bottom:0}
+</style><main>
+<header><strong>FROB</strong><span id="link">Подключение…</span></header><h1>Управление платформой</h1>
+<div class="layout"><section><h2>Ручное движение</h2><div class="row"><label for="speed">Скорость</label><output id="speedval"></output></div><input id="speed" type="range" min=".03" max="1.05" step=".01" value=".20">
+<div class="pad" id="pad"></div><button class="stop" id="stop">Стоп · Пробел</button></section>
+<div class="side"><section><h2>Проезд по одометрии</h2><form id="trip"><div class="fields"><label>Направление<select id="direction"><option value="forward">Вперёд</option><option value="back">Назад</option><option value="left">Влево</option><option value="right">Вправо</option></select></label><label>Дистанция, м<input id="distance" type="number" step="any" min=".01" value="0.50" required></label></div><button class="start">Проехать</button></form></section>
+<section><h2>Одометрия</h2><div class="metric" id="pose">X —　Y —　θ —</div><div class="heading"><article>HFI‑B9<b class="arrow" id="ia">↑</b><output id="iv">—</output></article><article>Энкодеры + IMU<b class="arrow" id="oa">↑</b><output id="ov">—</output></article></div><button type="button" id="align">Совместить нули стрелок</button><p id="scan"></p><span id="progress"></span></section></div></div>
+<section class="audio"><h2>Колонка</h2><div class="fields"><label>Громкость <output id="volval">70%</output><input id="volume" type="range" min="0" max="100" value="70"></label><label>MP3-файл<input id="file" type="file" accept="audio/mpeg,.mp3"><button type="button" id="upload">Загрузить</button></label></div><div class="fields"><label>Треки<select id="tracks"><option value="">Нет загруженных треков</option></select></label><button type="button" id="play">▶ Включить</button><button type="button" id="audioStop">■ Стоп</button></div><div class="fields"><label>Радио URL<input id="radio" type="url" placeholder="https://.../stream.mp3"></label><button type="button" id="radioPlay">▶ Включить радио</button></div><p id="audioStatus">Аудио остановлено</p></section>
+<footer><span id="status">Ожидание данных</span></footer></main>
+<script>
+const el=id=>document.getElementById(id);
+const keys={KeyQ:['Q','Поворот ↶'],KeyW:['W','Вперёд'],KeyE:['E','Поворот ↷'],KeyA:['A','Влево'],KeyS:['S','Назад'],KeyD:['D','Вправо']};
+const held=new Set(), buttons={}; let ws,online=false;
+const send=data=>{if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify(data))};
+function stop(){held.clear();paint();send({action:'stop'})}
+function paint(){for(const k in keys)buttons[k]?.classList.toggle('on',held.has(k))}
+function drive(){paint();if(!held.size){stop();return}
+ const has=k=>Number(held.has('Key'+k));
+ send({action:'drive',speed:+el('speed').value,x:has('W')-has('S'),y:has('A')-has('D'),turn:has('Q')-has('E')})}
+for(const [k,[letter,label]] of Object.entries(keys)){
+ const b=document.createElement('button');buttons[k]=b;b.className='key';b.innerHTML=letter+'<small>'+label+'</small>';el('pad').append(b);
+ b.onpointerdown=e=>{if(!online)return;b.setPointerCapture(e.pointerId);held.add(k);drive()};
+ b.onlostpointercapture=()=>{if(held.delete(k))drive()}
+}
+window.onkeydown=e=>{if(e.code==='Space'){e.preventDefault();stop();return}
+ if(!keys[e.code]||['number','text'].includes(e.target.type)||e.target.tagName==='SELECT'||!online)return;
+ e.preventDefault();if(!e.repeat){held.add(e.code);drive()}};
+window.onkeyup=e=>{if(held.delete(e.code))drive()};
+window.onblur=stop;document.onvisibilitychange=()=>{if(document.hidden)stop()};
+el('stop').onclick=stop;
+el('speed').oninput=()=>{el('speedval').value=Number(el('speed').value).toFixed(2)+' м/с';if(held.size)drive()};el('speed').oninput();
+el('trip').onsubmit=e=>{e.preventDefault();if(!online)return;held.clear();paint();send({action:'distance',direction:el('direction').value,distance:+el('distance').value,speed:+el('speed').value});el('trip').querySelector('button').focus()};
+const audio=async(action, extra={})=>{const r=await fetch('/audio/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...extra})});if(!r.ok){el('audioStatus').textContent='Ошибка аудио';return}renderAudio(await r.json())};
+function renderAudio(s){el('volume').value=s.volume;el('volval').value=s.volume+'%';const select=el('tracks'), old=select.value;select.innerHTML='';if(!s.files.length)select.add(new Option('Нет загруженных треков',''));for(const name of s.files)select.add(new Option(name,name));if(s.files.includes(old))select.value=old;el('audioStatus').textContent=s.playing?'▶ '+s.name:'Аудио остановлено'}
+el('volume').oninput=()=>{el('volval').value=el('volume').value+'%';audio('volume',{value:+el('volume').value})};el('play').onclick=()=>{if(el('tracks').value)audio('play',{name:el('tracks').value})};el('audioStop').onclick=()=>audio('stop');el('radioPlay').onclick=()=>{if(el('radio').value)audio('radio',{url:el('radio').value})};
+el('upload').onclick=async()=>{const f=el('file').files[0];if(!f)return;const data=new FormData();data.append('file',f);const r=await fetch('/audio/upload',{method:'POST',body:data});if(r.ok){renderAudio(await r.json());el('file').value='';el('audioStatus').textContent='Файл загружен'}else el('audioStatus').textContent='Ошибка загрузки'};
+fetch('/audio/state').then(r=>r.json()).then(renderAudio);
+let reference=null, imuZero=null;
+el('align').onclick=()=>{reference=null;imuZero=null};
+function arrow(id, angle){
+ const a=el(id+'a');a.style.visibility=angle===null?'hidden':'visible';
+ const degrees=angle===null?0:Math.atan2(Math.sin(angle),Math.cos(angle))*180/Math.PI;
+ a.style.transform='rotate('+(-degrees)+'deg)';
+ el(id+'v').textContent=angle===null?'Нет данных':degrees.toFixed(1)+'°';
+}
+function connect(){ws=new WebSocket('ws://'+location.host+'/control');
+ ws.onmessage=e=>{const s=JSON.parse(e.data);online=s.online;
+ el('link').textContent=online?'● Плата на связи':'○ Нет одометрии';el('link').className=online?'online':'';
+ el('trip').querySelector('button').disabled=!online;
+ const [x,y,h]=s.pose;
+ if(imuZero===null && Number.isFinite(s.imu_yaw))imuZero=s.imu_yaw;
+ if(!reference && Number.isFinite(s.imu_yaw) && online){reference=[s.imu_yaw,h];imuZero=s.imu_yaw}
+ arrow('i',imuZero!==null && Number.isFinite(s.imu_yaw)?s.imu_yaw-imuZero:null);
+ arrow('o',reference && online?h-reference[1]:null);
+ el('scan').textContent=s.scan?'Лидар · '+s.scan[0]+' отражений из '+s.scan[1]+' лучей':'Лидар · нет свежего скана';
+ el('pose').textContent='X '+x.toFixed(3)+' м　Y '+y.toFixed(3)+' м　θ '+(h*180/Math.PI).toFixed(1)+'°';
+ el('status').textContent=s.status;el('progress').textContent=s.status.includes('истанц')||s.status.includes('Проезд')?'Пройдено '+s.progress.toFixed(3)+' м':'';
+ if(!online){held.clear();paint()}};
+ ws.onclose=()=>{reference=null;imuZero=null;arrow('i',null);arrow('o',null);el('scan').textContent='Лидар · нет связи';held.clear();paint();online=false;el('link').textContent='○ Нет связи';el('link').className='';setTimeout(connect,800)}}
+connect();setInterval(()=>{if(!document.hidden&&document.hasFocus())send({action:'ping'})},100);
+</script></html>

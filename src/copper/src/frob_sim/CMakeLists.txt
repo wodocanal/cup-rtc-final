@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.8)
+project(frob_sim LANGUAGES NONE)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/wall_arena scripts/copper_mission.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/copper_robot.py scripts/copper_world.py DESTINATION lib/${PROJECT_NAME})
+install(FILES ../frob_bringup/meshes/robot.stl DESTINATION share/${PROJECT_NAME}/meshes)
+install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
+ament_package()

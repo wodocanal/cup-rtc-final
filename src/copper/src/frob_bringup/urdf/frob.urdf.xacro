@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="frob">
+  <xacro:arg name="laser_xyz" default="0.162 0 0.039"/>
+  <xacro:arg name="laser_rpy" default="3.14159265359 0 3.14159265359"/>
+  <xacro:arg name="imu_xyz" default="0 0 0"/>
+  <xacro:arg name="imu_rpy" default="0 0 0"/>
+  <link name="base_link">
+    <visual>
+      <geometry><mesh filename="package://frob_bringup/meshes/robot.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="chassis"><color rgba="0.45 0.51 0.56 1"/></material>
+    </visual>
+  </link>
+  <link name="laser"/>
+  <joint name="lidar_mount" type="fixed">
+    <parent link="base_link"/><child link="laser"/>
+    <origin xyz="$(arg laser_xyz)" rpy="$(arg laser_rpy)"/>
+  </joint>
+  <link name="imu_link"/>
+  <joint name="imu_mount" type="fixed">
+    <parent link="base_link"/><child link="imu_link"/>
+    <origin xyz="$(arg imu_xyz)" rpy="$(arg imu_rpy)"/>
+  </joint>
+</robot>

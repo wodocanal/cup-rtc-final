@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.8)
+project(rover_wall_follow LANGUAGES NONE)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/wall_follow.py scripts/wall_scan_pass.py DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+ament_package()

@@ -1,0 +1,4 @@
+#pragma once
+#define LAB_SSID "YOUR_WIFI_SSID"
+#define LAB_KEY "YOUR_WIFI_PASSWORD"
+#define AP_KEY "CHANGE_THIS_AP_PASSWORD"

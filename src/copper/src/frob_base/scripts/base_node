@@ -1,0 +1,172 @@
+#!/usr/bin/python3
+import math
+import time
+
+import rclpy
+import serial
+from geometry_msgs.msg import TransformStamped, Twist
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from std_msgs.msg import Int32MultiArray
+from tf2_ros import TransformBroadcaster
+from visualization_msgs.msg import Marker, MarkerArray
+
+METRES_PER_TICK = math.pi * 0.100 / 1316
+ARM = (0.160 + 0.204) / 2
+LIMIT = 200 * 1316 / 60
+PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0'
+
+
+def wheel_targets(cmd):
+    x, y, turn = cmd.linear.x, cmd.linear.y, ARM * cmd.angular.z
+    speeds = (x-y-turn, x+y+turn, x+y-turn, x-y+turn)
+    return [round(v / METRES_PER_TICK) for v in speeds]
+
+
+class Base(Node):
+    def __init__(self):
+        super().__init__('frob_base')
+        self.port = serial.Serial(self.declare_parameter('port', PORT).value,
+                                  115200, timeout=0, write_timeout=0.05, exclusive=True)
+        self.stream = bytearray()
+        self.controller = False
+        self.last_rx = self.last_command = -math.inf
+        self.cmd = Twist()
+        self.previous = None
+        self.x = self.y = self.yaw = 0.0
+        self.odom = self.create_publisher(Odometry, 'odom', 10)
+        self.enc = self.create_publisher(Int32MultiArray, 'encoder_ticks', 10)
+        self.model = self.create_publisher(MarkerArray, 'wheel_model', 1)
+        self.tf = TransformBroadcaster(self) if self.declare_parameter('publish_tf', True).value else None
+        # Starting estimates for vx, vy and yaw-rate variance; lateral slip is less predictable.
+        self.twist_variances = self.declare_parameter(
+            'twist_variances', [0.0025, 0.01, 0.0225]).value
+        if len(self.twist_variances) != 3 or not all(
+                math.isfinite(value) and value > 0 for value in self.twist_variances):
+            raise ValueError('twist_variances must contain three positive finite variances')
+        self.create_subscription(Twist, 'cmd_vel', self.command, 1)
+        self.create_timer(0.01, self.read)
+        self.create_timer(0.05, self.send)
+        self.create_timer(0.5, self.draw)
+
+    def command(self, msg):
+        if self.controller and all(map(math.isfinite, (msg.linear.x, msg.linear.y, msg.angular.z))):
+            self.cmd = msg
+            self.last_command = time.monotonic()
+        else:
+            self.last_command = -math.inf
+
+    def send(self):
+        now = time.monotonic()
+        if now - self.last_rx > 0.3:
+            self.controller = False
+            self.last_command = -math.inf
+        if self.controller:
+            active = now - self.last_command < 0.3
+            cmd = self.cmd if active else Twist()
+            hold = (cmd.linear.x or cmd.linear.y) and cmd.angular.z == 0.0
+            op = 'hold' if hold else 'set'
+            values = wheel_targets(cmd)
+            self.port.write((op + ' ' + ' '.join(map(str, values)) + '\n').encode())
+        else:
+            # Passive odometry also works on the original bench firmware.
+            self.port.write(b'ticks\n')
+
+    def read(self):
+        self.stream.extend(self.port.read(self.port.in_waiting))
+        while b'\n' in self.stream:
+            line, _, rest = self.stream.partition(b'\n')
+            self.stream = bytearray(rest)
+            fields = line.strip().split(b',')
+            try:
+                if fields[0] == b'state' and len(fields) == 10:
+                    ms, *data = map(int, fields[1:])
+                    ticks = data[:4]
+                    mode = 'state'
+
+                elif fields[0] == b'ticks' and len(fields) == 5 and not self.controller:
+                    ticks = [n*s for n, s in zip(map(int, fields[1:]), (-1,-1,-1,1))]
+                    ms = int(time.monotonic()*1000)
+                    mode = 'ticks'
+                else:
+                    continue
+                msg = Int32MultiArray(data=ticks)
+            except (ValueError, OverflowError, AssertionError):
+                continue
+            self.controller = mode == 'state'
+            self.last_rx = time.monotonic()
+            self.enc.publish(msg)
+            self.integrate(mode, ms, ticks)
+        if len(self.stream) > 4096:
+            self.stream.clear()
+
+    def integrate(self, mode, ms, ticks):
+        dx = dy = da = vx = vy = omega = 0.0
+        if self.previous and self.previous[0] == mode:
+            _, last_ms, last_ticks = self.previous
+            dt = ((ms-last_ms) % 2**32) / 1000
+            steps = [(a-b+2**31) % 2**32-2**31 for a,b in zip(ticks,last_ticks)]
+            if 0 < dt < 5 and max(map(abs,steps)) <= 1.8*LIMIT*dt+8:
+                fl,fr,rl,rr = [n*METRES_PER_TICK for n in steps]
+                dx = (fl+fr+rl+rr)/4
+                dy = (-fl+fr+rl-rr)/4
+                da = (-fl+fr-rl+rr)/(4*ARM)
+                vx, vy, omega = dx/dt, dy/dt, da/dt
+        self.previous = mode, ms, ticks
+        heading = self.yaw + da/2
+        arc = math.sin(da/2)/(da/2) if abs(da)>1e-8 else 1.0
+        self.x += arc*(math.cos(heading)*dx-math.sin(heading)*dy)
+        self.y += arc*(math.sin(heading)*dx+math.cos(heading)*dy)
+        self.yaw += da
+        out = Odometry()
+        out.header.stamp = self.get_clock().now().to_msg()
+        out.header.frame_id, out.child_frame_id = 'odom', 'base_link'
+        pose = out.pose.pose
+        pose.position.x, pose.position.y = self.x, self.y
+        pose.orientation.z, pose.orientation.w = math.sin(self.yaw/2), math.cos(self.yaw/2)
+        twist = out.twist.twist
+        twist.linear.x, twist.linear.y, twist.angular.z = vx, vy, omega
+        for index, variance in zip((0, 7, 35), self.twist_variances):
+            out.twist.covariance[index] = variance
+        self.odom.publish(out)
+        if self.tf is None:
+            return
+        tf = TransformStamped(header=out.header, child_frame_id='base_link')
+        tf.transform.translation.x, tf.transform.translation.y = self.x, self.y
+        tf.transform.rotation = pose.orientation
+        self.tf.sendTransform(tf)
+
+    def draw(self):
+        wheels = []
+        for i, (x,y) in enumerate(((.080,.102),(.080,-.102),(-.080,.102),(-.080,-.102))):
+            m = Marker()
+            m.header.frame_id = 'base_link'
+            m.frame_locked = True
+            m.id, m.type = i, Marker.CYLINDER
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = x,y,.050
+            m.pose.orientation.x = m.pose.orientation.w = math.sqrt(.5)
+            m.scale.x, m.scale.y, m.scale.z = .100,.100,.046
+            m.color.r, m.color.g, m.color.b, m.color.a = .15,.65,.85,1.
+            wheels.append(m)
+        self.model.publish(MarkerArray(markers=wheels))
+
+
+def main():
+    rclpy.init()
+    node = Base()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            node.port.write(b'stop\n')
+        except serial.SerialException:
+            pass
+        node.port.close()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

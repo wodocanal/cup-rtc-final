@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.8)
+project(frob_base LANGUAGES NONE)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/base_node scripts/web_panel scripts/filter_scan scripts/wall_follow.py scripts/wall_scan_pass.py scripts/copper_mission_physical.py scripts/copper_camera_reader.py scripts/run_copper_physical.sh DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config launch web DESTINATION share/${PROJECT_NAME})
+ament_package()

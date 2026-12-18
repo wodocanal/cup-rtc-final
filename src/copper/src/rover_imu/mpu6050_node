@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Read an MPU6050 using Linux i2c-dev and publish ROS IMU measurements in SI units."""
+
+import ctypes
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import serial
+import struct
+import tempfile
+import time
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import Imu
+from std_msgs.msg import Float64
+from std_srvs.srv import Trigger
+
+GRAVITY = 9.80665
+SAMPLE_PERIOD = 0.01
+BIAS_PATH = '~/.ros/frob_imu/gyro_bias.json'
+
+
+class I2cMessage(ctypes.Structure):
+    _fields_ = [('address', ctypes.c_uint16), ('flags', ctypes.c_uint16),
+                ('length', ctypes.c_uint16), ('data', ctypes.POINTER(ctypes.c_ubyte))]
+
+
+class I2cTransfer(ctypes.Structure):
+    _fields_ = [('messages', ctypes.POINTER(I2cMessage)), ('count', ctypes.c_uint32)]
+
+
+class Mpu6050:
+    def __init__(self, path, address):
+        self.address = address
+        self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            # I2C_SLAVE checks that a kernel driver does not own this device.
+            fcntl.ioctl(self.fd, 0x0703, address)
+            identity = self.read(0x75, 1)[0]
+            if identity != 0x68:
+                raise OSError(f'Unexpected WHO_AM_I 0x{identity:02x}')
+            self.write(0x6B, 1)  # Wake up, use the X gyro PLL.
+            time.sleep(0.1)
+            self.write(0x6C, 0)  # Enable all axes.
+            self.write(0x1A, 3)  # ~42 Hz DLPF, internal sample rate 1 kHz.
+            self.write(0x19, 9)  # Divide to 100 Hz.
+            self.write(0x1B, 0)  # ±250 degrees/s.
+            self.write(0x1C, 0)  # ±2 g.
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        os.close(self.fd)
+
+    def write(self, register, value):
+        if os.write(self.fd, bytes([register, value])) != 2:
+            raise OSError('Incomplete MPU6050 register write')
+
+    def read(self, register, length):
+        command = (ctypes.c_ubyte * 1)(register)
+        reply = (ctypes.c_ubyte * length)()
+        messages = (I2cMessage * 2)(
+            I2cMessage(self.address, 0, 1, command),
+            I2cMessage(self.address, 1, length, reply))
+        # I2C_RDWR issues a repeated START between register address and read.
+        if fcntl.ioctl(self.fd, 0x0707, I2cTransfer(messages, 2)) != 2:
+            raise OSError('Incomplete MPU6050 register read')
+        return bytes(reply)
+
+    def sample(self):
+        ax, ay, az, _, gx, gy, gz = struct.unpack('>7h', self.read(0x3B, 14))
+        accel = tuple(raw * GRAVITY / 16384.0 for raw in (ax, ay, az))
+        gyro = tuple(math.radians(raw / 131.0) for raw in (gx, gy, gz))
+        return accel, gyro
+
+
+class HandsFreeImu:
+    """HFI-B9 serial stream. Pair fresh 0x51 and 0x52 packets within one cycle."""
+    def __init__(self, path):
+        self.port = serial.Serial(path, 921600, timeout=0, exclusive=True)
+        self.port.reset_input_buffer()
+        self.buffer = bytearray()
+        self.accel = None
+        self.last_pair = time.monotonic()
+        self.yaw = None
+
+    def close(self):
+        self.port.close()
+
+    def sample(self):
+        self.yaw = None
+        self.buffer.extend(self.port.read(self.port.in_waiting))
+        latest = None
+        while len(self.buffer) >= 11:
+            start = self.buffer.find(b'\x55')
+            if start < 0:
+                self.buffer.clear()
+                break
+            del self.buffer[:start]
+            if len(self.buffer) < 11:
+                break
+            packet = self.buffer[:11]
+            if sum(packet[:10]) % 256 != packet[10]:
+                self.accel = None
+                del self.buffer[:1]
+                continue
+            del self.buffer[:11]
+            axes = struct.unpack_from('<hhh', packet, 2)
+            if packet[1] == 0x53:
+                # Onboard attitude packet, signed yaw in half-turns.
+                self.yaw = axes[2] * math.pi / 32768
+                self.accel = None
+            elif packet[1] == 0x51:
+                self.accel = tuple(v * (16 * GRAVITY / 32768) for v in axes)
+            elif packet[1] == 0x52 and self.accel is not None:
+                gyro = tuple(math.radians(v * 2000 / 32768) for v in axes)
+                latest = self.accel, gyro
+                self.last_pair = time.monotonic()
+                self.accel = None
+            else:
+                self.accel = None
+        if time.monotonic() - self.last_pair > 1:
+            raise OSError('No valid accelerometer/gyro packet pairs for one second')
+        return latest
+
+
+def stationary_bias(samples):
+    accelerations, rates = zip(*samples)
+    accel_axes = list(zip(*accelerations))
+    rate_axes = list(zip(*rates))
+    mean_accel = [statistics.fmean(a) for a in accel_axes]
+    bias = [statistics.fmean(w) for w in rate_axes]
+    if (abs(math.hypot(*mean_accel) - GRAVITY) > 0.8
+            or any(statistics.pstdev(a) > 0.15 for a in accel_axes)
+            or any(statistics.pstdev(w) > 0.015 for w in rate_axes)
+            or math.hypot(*bias) > 0.15):
+        raise ValueError('Motion or excessive vibration detected; hold robot stationary and retry')
+    return bias
+
+
+def save_bias(path, bias):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump({'gyro_bias_rad_s': bias}, file)
+            file.flush()
+            os.fsync(file.fileno())
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class ImuNode(Node):
+    def __init__(self):
+        super().__init__('mpu6050')
+        self.source = self.declare_parameter('source', 'mpu6050').value
+        if self.source not in ('mpu6050', 'hfi_b9'):
+            raise ValueError('Unknown IMU source')
+        self.port = self.declare_parameter('port', '/dev/serial/by-id/usb-Silicon_Labs_HandsFree_IMU_USB_to_UART_Bridge_Controller_0001-if00-port0').value
+        self.bus = self.declare_parameter('bus', '/dev/i2c-1').value
+        self.address = self.declare_parameter('address', 104).value
+        if self.address not in (0x68, 0x69):
+            raise ValueError('address must be 104 or 105')
+        self.bias_path = Path(self.declare_parameter('bias_file', BIAS_PATH if self.source == 'mpu6050' else '~/.ros/frob_imu/hfi_b9_bias.json').value).expanduser()
+        self.frame = self.declare_parameter('frame_id', 'imu_link').value
+        self.bias = [0.0] * 3
+        try:
+            bias = json.loads(self.bias_path.read_text())['gyro_bias_rad_s']
+            if len(bias) != 3 or not all(math.isfinite(v) for v in bias):
+                raise ValueError('Invalid bias vector')
+            self.bias = bias
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            self.get_logger().warn(f'Using zero gyro bias ({exc}); run /imu/calibrate at rest')
+        self.device = None
+        self.retry_after = 0.0
+        self.publisher = self.create_publisher(Imu, 'imu/data_raw', 10)
+        self.yaw_pub = self.create_publisher(Float64, 'imu/yaw', 1) if self.source == 'hfi_b9' else None
+        self.create_service(Trigger, 'imu/calibrate', self.calibrate)
+        self.create_timer(SAMPLE_PERIOD, self.publish_sample)
+
+    def disconnect(self):
+        if self.device:
+            self.device.close()
+            self.device = None
+        self.retry_after = time.monotonic() + 2.0
+
+    def calibrate(self, request, response):
+        if self.device is None:
+            response.message = f'{self.source} unavailable'
+            return response
+        try:
+            samples = []
+            deadline = time.monotonic() + 8
+            while len(samples) < 400:
+                sample = self.device.sample()
+                if sample is not None:
+                    samples.append(sample)
+                if time.monotonic() > deadline:
+                    raise ValueError('Insufficient fresh samples')
+                time.sleep(SAMPLE_PERIOD)
+            bias = stationary_bias(samples)
+            save_bias(self.bias_path, bias)
+            self.bias = bias
+            response.success = True
+            response.message = f'Saved gyro bias in rad/s {bias} to {self.bias_path}'
+        except (OSError, ValueError) as exc:
+            response.message = str(exc)
+        return response
+
+    def publish_sample(self):
+        if self.device is None and time.monotonic() < self.retry_after:
+            return
+        try:
+            if self.device is None:
+                self.device = HandsFreeImu(self.port) if self.source == 'hfi_b9' else Mpu6050(self.bus, self.address)
+                self.get_logger().info(f'Opened {self.source}')
+            sample = self.device.sample()
+            if self.yaw_pub is not None and self.device.yaw is not None:
+                self.yaw_pub.publish(Float64(data=self.device.yaw))
+            if sample is None:
+                return
+            accel, gyro = sample
+        except OSError as exc:
+            self.disconnect()
+            self.get_logger().warn(f'{self.source}: {exc}', throttle_duration_sec=15)
+            return
+        msg = Imu()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.frame
+        msg.orientation_covariance[0] = -1.0
+        msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = accel
+        msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = (
+            rate - bias for rate, bias in zip(gyro, self.bias))
+        for index in (0, 4, 8):
+            msg.linear_acceleration_covariance[index] = 0.10 ** 2
+            msg.angular_velocity_covariance[index] = 0.02 ** 2
+        self.publisher.publish(msg)
+
+
+def main():
+    rclpy.init()
+    node = ImuNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.disconnect()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

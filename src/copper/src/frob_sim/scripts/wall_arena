@@ -1,0 +1,239 @@
+#!/usr/bin/python3
+"""2-D mecanum wheel plant and ray-cast lidar. All dimensions in metres."""
+
+import math
+import random
+import time
+
+import rclpy
+from geometry_msgs.msg import Point, TransformStamped, Twist
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Int32MultiArray
+from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+from visualization_msgs.msg import Marker, MarkerArray
+
+ARM = (0.160 + 0.204) / 2
+TICK = math.pi * 0.100 / 1316
+MAX_SPEED = math.pi * 0.100 * 200 / 60
+WALL = 0.74
+SEGMENTS = [((WALL, -2.0), (WALL, 2.0))]
+for center in [-0.7, -0.34, 0.18, 0.64]:
+    corners = [
+        (WALL, center - 0.045),
+        (WALL - 0.06, center - 0.045),
+        (WALL - 0.06, center + 0.045),
+        (WALL, center + 0.045),
+    ]
+    SEGMENTS.extend(zip(corners, corners[1:]))
+
+
+def body(wheels):
+    fl, fr, rl, rr = wheels
+    return (
+        (fl + fr + rl + rr) / 4,
+        (-fl + fr + rl - rr) / 4,
+        (-fl + fr - rl + rr) / (4 * ARM),
+    )
+
+
+def advance(pose, dx, dy, da):
+    x, y, a = pose
+    mid = a + da / 2
+    return (
+        x + dx * math.cos(mid) - dy * math.sin(mid),
+        y + dx * math.sin(mid) + dy * math.cos(mid),
+        a + da,
+    )
+
+
+class Arena(Node):
+    def __init__(self):
+        super().__init__("wall_arena")
+        self.truth = (
+            0.0,
+            0.0,
+            math.radians(self.declare_parameter("initial_yaw_deg", 12.0).value),
+        )
+        self.odom = self.truth
+        self.distance = self.declare_parameter("distance", 0.5).value
+        if not math.isfinite(self.distance) or self.distance <= 0:
+            raise ValueError("distance must be positive")
+        self.rng = random.Random(37)
+        self.wheels = [0.0] * 4
+        self.travel = [0.0] * 4
+        self.ticks = [0] * 4
+        self.cmd = Twist()
+        self.last = time.monotonic()
+        self.last_cmd = -math.inf
+        self.finished = False
+        self.path = []
+        self.feedback = self.create_publisher(Odometry, "odom", 1)
+        self.enc = self.create_publisher(Int32MultiArray, "encoder_ticks", 1)
+        self.scan_pub = self.create_publisher(LaserScan, "scan_raw", 1)
+        self.scene = self.create_publisher(MarkerArray, "scene", 1)
+        self.tf = TransformBroadcaster(self)
+        self.static_tf = StaticTransformBroadcaster(self)
+        mount = TransformStamped()
+        mount.header.frame_id = "base_link"
+        mount.header.stamp = self.get_clock().now().to_msg()
+        mount.child_frame_id = "laser"
+        mount.transform.translation.x = 0.162
+        mount.transform.translation.z = 0.039
+        mount.transform.rotation.y = 1.0
+        self.static_tf.sendTransform(mount)
+        self.create_subscription(Twist, "cmd_vel", self.command, 1)
+        self.create_timer(0.02, self.step)
+        self.create_timer(0.10, self.scan)
+
+    def command(self, msg):
+        self.last_cmd = time.monotonic()
+        self.cmd = msg
+
+    def step(self):
+        now = time.monotonic()
+        dt = min(now - self.last, 0.1)
+        self.last = now
+        if -self.odom[1] >= self.distance and not self.finished:
+            self.finished = True
+            self.get_logger().info("Target reached; braking virtual wheels")
+        cmd = self.cmd if not self.finished and now - self.last_cmd < 0.30 else Twist()
+        x, y, r = cmd.linear.x, cmd.linear.y, cmd.angular.z * ARM
+        targets = [x - y - r, x + y + r, x + y - r, x - y + r]
+        scale = max(1.0, max(map(abs, targets)) / MAX_SPEED)
+        deltas = []
+        for i, v in enumerate(targets):
+            self.wheels[i] += (v / scale - self.wheels[i]) * (-math.expm1(-dt / 0.08))
+            self.travel[i] += self.wheels[i] * dt
+            count = round(self.travel[i] / TICK)
+            deltas.append((count - self.ticks[i]) * TICK)
+            self.ticks[i] = count
+        vx, vy, w = body(self.wheels)
+        self.truth = advance(self.truth, vx * dt, 0.97 * vy * dt, w * dt)
+        self.odom = advance(self.odom, *body(deltas))
+        self.enc.publish(Int32MultiArray(data=self.ticks))
+        msg = Odometry()
+        msg.header.frame_id = "arena"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.child_frame_id = "base_link"
+        x, y, a = self.odom
+        msg.pose.pose.position = Point(x=x, y=y)
+        q = msg.pose.pose.orientation
+        q.z, q.w = math.sin(a / 2), math.cos(a / 2)
+        msg.twist.twist.linear.x = vx
+        msg.twist.twist.linear.y = vy
+        msg.twist.twist.angular.z = w
+        self.feedback.publish(msg)
+        tf = TransformStamped()
+        tf.header = msg.header
+        tf.child_frame_id = "base_link"
+        tf.transform.translation.x = x
+        tf.transform.translation.y = y
+        tf.transform.rotation = q
+        self.tf.sendTransform(tf)
+
+    def scan(self):
+        x, y, yaw = self.truth
+        c, s = math.cos(yaw), math.sin(yaw)
+        ox, oy = x + 0.162 * c, y + 0.162 * s
+        msg = LaserScan()
+        msg.header.frame_id = "laser"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.angle_min = -math.pi
+        msg.angle_increment = math.tau / 720
+        msg.angle_max = msg.angle_min + 719 * msg.angle_increment
+        msg.range_min, msg.range_max = 0.05, 8.0
+        msg.scan_time = 0.1
+        ranges = []
+        for i in range(720):
+            angle = msg.angle_min + i * msg.angle_increment
+            # roll=pi, yaw=pi in the robot's URDF.
+            dx, dy = -math.cos(angle), math.sin(angle)
+            dx, dy = c * dx - s * dy, s * dx + c * dy
+            nearest = math.inf
+            for (ax, ay), (bx, by) in SEGMENTS:
+                sx, sy = bx - ax, by - ay
+                cross = dx * sy - dy * sx
+                if abs(cross) < 1e-9:
+                    continue
+                t = ((ax - ox) * sy - (ay - oy) * sx) / cross
+                u = ((ax - ox) * dy - (ay - oy) * dx) / cross
+                if msg.range_min < t < min(nearest, msg.range_max) and 0 <= u <= 1:
+                    nearest = t
+            ranges.append(nearest + self.rng.gauss(0, 0.002))
+        msg.ranges = ranges
+        self.scan_pub.publish(msg)
+
+        def line(idx, coords, rgb, width):
+            m = Marker()
+            m.header.frame_id = "arena"
+            m.header.stamp = msg.header.stamp
+            m.ns, m.id, m.type = "simulation", idx, Marker.LINE_STRIP
+            m.pose.orientation.w = 1.0
+            m.scale.x = width
+            m.color.r, m.color.g, m.color.b = rgb
+            m.color.a = 1.0
+            m.points = [Point(x=float(u), y=float(v)) for u, v in coords]
+            return m
+
+        if not self.path or math.dist(self.path[-1], (x, y)) > 0.004:
+            self.path.append((x, y))
+        scene = [line(i, seg, (0.6, 0.6, 0.6), 0.012) for i, seg in enumerate(SEGMENTS)]
+
+        def world(u, v):
+            return x + c * u - s * v, y + s * u + c * v
+
+        outline = [
+            world(u, v)
+            for u, v in [
+                (0.15, 0.13),
+                (0.15, -0.13),
+                (-0.15, -0.13),
+                (-0.15, 0.13),
+                (0.15, 0.13),
+            ]
+        ]
+        for idx, (cx, cy) in enumerate(
+            [(0.08, 0.102), (0.08, -0.102), (-0.08, 0.102), (-0.08, -0.102)]
+        ):
+            wheel = [
+                world(cx + u, cy + v)
+                for u, v in [
+                    (-0.05, -0.023),
+                    (0.05, -0.023),
+                    (0.05, 0.023),
+                    (-0.05, 0.023),
+                    (-0.05, -0.023),
+                ]
+            ]
+            scene.append(line(60 + idx, wheel, (0.9, 0.55, 0.12), 0.007))
+        scene.extend(
+            [
+                line(50, outline, (1.0, 0.85, 0.1), 0.012),
+                line(51, [(x, y), world(0.22, 0)], (1.0, 0.85, 0.1), 0.017),
+                line(
+                    52,
+                    self.path if len(self.path) > 1 else [(x, y), (x, y)],
+                    (0.25, 0.55, 1.0),
+                    0.012,
+                ),
+            ]
+        )
+        self.scene.publish(MarkerArray(markers=scene))
+
+
+def main():
+    rclpy.init()
+    n = Arena()
+    try:
+        rclpy.spin(n)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        n.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

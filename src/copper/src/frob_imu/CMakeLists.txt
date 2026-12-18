@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.8)
+project(frob_imu LANGUAGES NONE)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/mpu6050_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+ament_package()
